@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --surface-canvas: #050507;
+  --surface-panel: rgba(11, 13, 19, 0.90);
+  --surface-elevated: rgba(17, 20, 29, 0.94);
+  --ink-primary: #F4F4F6;
+  --ink-secondary: #A1A7B5;
+  --ink-muted: #767D8F;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --sem-critical: #F87171;
+  --sem-warning: #FBBF24;
+  --sem-ok: #34D399;
+}
+
+@layer base {
+  html {
+    min-height: 100%;
+    width: 100%;
+    background-color: var(--surface-canvas);
+    overflow-x: clip;
+    overflow-y: auto;
+  }
+
+  body {
+    min-height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--surface-canvas);
+    color: var(--ink-primary);
+    font-family: var(--font-sans);
+  }
+
+  #root {
+    min-height: 100%;
+    width: 100%;
+  }
+
+  h1,
+  h2,
+  h3 {
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+  }
+
+  button:not(:disabled),
+  select:not(:disabled),
+  a[href] {
+    cursor: pointer;
+  }
+}
+
+.font-editorial {
+  font-family: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Clearly visible dark-obsidian scrollbar for data-list screens (Chromium/WebKit) */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.32);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.54);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* Firefox fallback without disabling Chromium ::-webkit-scrollbar */
+@supports not selector(::-webkit-scrollbar) {
+  html,
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.34) rgba(255, 255, 255, 0.05);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

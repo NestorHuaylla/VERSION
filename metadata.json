@@ -1,0 +1,5 @@
+{
+  "name": "CadenaPro — Producción y Aprovisionamiento de Proveedores",
+  "description": "Sistema web de gestión de producción, aprovisionamiento MRP, evaluación multicriterio de proveedores, planificación EDD, control de calidad FEFO y despacho GS1/ASN para la cadena de suministro de un supermercado.",
+  "requestFramePermissions": []
+}

@@ -1,0 +1,900 @@
+Sí tengo acceso completo a tu documento **`Proyecto_Produccion_Proveedores_Supermercado_ADA.docx`**, y para nada es demasiado: todo tu módulo **Producción – Proveedores** queda modelado de forma limpia en **25 tablas normalizadas**, **3 vistas de negocio/KPIs** y **2 procedimientos almacenados atómicos** que protegen tus reglas críticas directo dentro de **SQL Server**.
+
+## Mapa de la Base de Datos vs. tu Proyecto
+
+| Bloque | Tablas en SQL Server | Qué cubre del documento |
+| --- | --- | --- |
+| **Seguridad y Auditoría** | `Roles`, `Users`, `AuditLogs` | Roles de los 8 actores, mínimo privilegio (RNF-02) y bitácora inmutable con usuario, fecha y motivo (RF-19, RNF-03). |
+| **Maestro y Recetas** | `Products`, `RawMaterials`, `ProductBom` | SKUs/GTIN (GS1), materias primas con punto de reposición y recetas BOM con merma estándar (RF-04, RNF-06). |
+| **SRM y Compras** | `Suppliers`, `SupplierCertifications`, `SupplierOffers`, `PurchaseRequisitions`, `MaterialPurchaseOrders`, `MaterialPurchaseOrderItems` | Homologación/bloqueo, vigencia de certificados críticos, scoring multicriterio (30/25/20/15/10), requisiciones y OCP (RF-06 a RF-09, T03, T04, T10). |
+| **Órdenes Supermercado** | `SupermarketOrders`, `SupermarketOrderItems` | Gateway OCS con idempotencia `(order_code, order_version)` y los 12 estados de la máquina de estados (RF-01 a RF-03, T02). |
+| **Inventario y Reservas** | `MaterialBatches`, `MaterialReservations` | Control por lote, caducidad FEFO, `CHECK (reserved_qty <= stock_qty)` y bloqueo contra doble reserva (RF-05, RF-10, RNF-01, T01, T09). |
+| **Planta y Trazabilidad** | `ProductionLines`, `ProductionOrders`, `FinishedProductBatches`, `ProductionConsumptions` | Capacidad finita, secuenciación EDD y trazabilidad completa lote-a-lote MP → OP → PT (RF-12, RF-13, T05). |
+| **Calidad y CAPA** | `QualityInspections`, `NonConformitiesCapa` | Inspección humana MP y PT, liberación/rechazo y acciones correctivas con responsable y plazo (RF-11, RF-14, T06, T07). |
+| **Despacho, ASN y Alertas** | `ShipmentsAsn`, `LogisticUnitsSscc`, `OperationalAlerts` | Pallets con códigos SSCC-18, candado QA en ASN, validación de cantidades y alertas operativas (RF-15, RF-16, RF-18, T08, T10).
+
+ |
+
+---
+
+## Script 1: `01_schema_and_indexes.sql` (Estructura, reglas e índices)
+
+Ejecuta primero este script en **SSMS** conectado a tu SQL Server en AWS:
+
+```sql
+-- ============================================================================
+-- 01_schema_and_indexes.sql
+-- Base de Datos: SupermercadoSCM (Módulo Producción - Proveedores)
+-- Motor: Microsoft SQL Server 2022
+-- ============================================================================
+
+IF DB_ID(N'SupermercadoSCM') IS NULL
+BEGIN
+    CREATE DATABASE SupermercadoSCM;
+END
+GO
+
+USE SupermercadoSCM;
+GO
+
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
+-- ============================================================================
+-- 1. SEGURIDAD, ROLES Y AUDITORÍA (RNF-02, RF-19, RNF-03)
+-- ============================================================================
+CREATE TABLE dbo.Roles (
+    role_id         INT IDENTITY(1,1) PRIMARY KEY,
+    role_code       VARCHAR(30)  NOT NULL UNIQUE,
+    role_name       NVARCHAR(80) NOT NULL,
+    description     NVARCHAR(250) NULL
+);
+
+CREATE TABLE dbo.Users (
+    user_id         INT IDENTITY(1,1) PRIMARY KEY,
+    role_id         INT           NOT NULL REFERENCES dbo.Roles(role_id),
+    full_name       NVARCHAR(120) NOT NULL,
+    email           NVARCHAR(150) NOT NULL UNIQUE,
+    password_hash   NVARCHAR(255) NOT NULL,
+    is_active       BIT           NOT NULL DEFAULT 1,
+    created_at      DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+CREATE TABLE dbo.AuditLogs (
+    audit_id        BIGINT IDENTITY(1,1) PRIMARY KEY,
+    entity_name     VARCHAR(60)   NOT NULL,
+    entity_id       BIGINT        NOT NULL,
+    action_name     VARCHAR(50)   NOT NULL,
+    previous_status VARCHAR(40)   NULL,
+    new_status      VARCHAR(40)   NULL,
+    reason          NVARCHAR(400) NOT NULL,
+    changed_by      INT           NOT NULL REFERENCES dbo.Users(user_id),
+    changed_at      DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    metadata_json   NVARCHAR(MAX) NULL
+);
+
+-- ============================================================================
+-- 2. MAESTRO DE PRODUCTOS, MATERIAS PRIMAS Y BOM (RF-04, RNF-06)
+-- ============================================================================
+CREATE TABLE dbo.Products (
+    product_id                INT IDENTITY(1,1) PRIMARY KEY,
+    sku                       VARCHAR(40)    NOT NULL UNIQUE,
+    gtin                      VARCHAR(14)    NOT NULL UNIQUE, -- Estándar GS1 (GTIN-13/14)
+    name                      NVARCHAR(150)  NOT NULL,
+    description               NVARCHAR(300)  NULL,
+    unit_of_measure           VARCHAR(20)    NOT NULL,        -- UND, CAJA, KG, LT
+    std_prod_minutes_per_unit DECIMAL(10,4)  NOT NULL CHECK (std_prod_minutes_per_unit > 0),
+    is_active                 BIT            NOT NULL DEFAULT 1,
+    created_at                DATETIME2(3)   NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+CREATE TABLE dbo.RawMaterials (
+    material_id         INT IDENTITY(1,1) PRIMARY KEY,
+    material_code       VARCHAR(40)   NOT NULL UNIQUE,
+    name                NVARCHAR(150) NOT NULL,
+    unit_of_measure     VARCHAR(20)   NOT NULL,               -- KG, LT, UND
+    reorder_point       DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (reorder_point >= 0),
+    safety_stock        DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (safety_stock >= 0),
+    avg_daily_demand    DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (avg_daily_demand >= 0),
+    std_lead_time_days  INT           NOT NULL DEFAULT 1 CHECK (std_lead_time_days >= 0),
+    is_perishable       BIT           NOT NULL DEFAULT 1,
+    is_active           BIT           NOT NULL DEFAULT 1
+);
+
+CREATE TABLE dbo.ProductBom (
+    bom_id          INT IDENTITY(1,1) PRIMARY KEY,
+    product_id      INT           NOT NULL REFERENCES dbo.Products(product_id),
+    material_id     INT           NOT NULL REFERENCES dbo.RawMaterials(material_id),
+    qty_per_unit    DECIMAL(18,4) NOT NULL CHECK (qty_per_unit > 0),
+    std_waste_pct   DECIMAL(5,4)  NOT NULL DEFAULT 0 CHECK (std_waste_pct >= 0 AND std_waste_pct < 1),
+    effective_from  DATE          NOT NULL DEFAULT CAST(SYSUTCDATETIME() AS DATE),
+    effective_to    DATE          NULL,
+    is_active       BIT           NOT NULL DEFAULT 1,
+    CONSTRAINT UQ_ProductBom_ProductMaterial UNIQUE (product_id, material_id, effective_from)
+);
+
+-- ============================================================================
+-- 3. PROVEEDORES DE MATERIA PRIMA - SRM (RF-07, RF-08)
+-- ============================================================================
+CREATE TABLE dbo.Suppliers (
+    supplier_id        INT IDENTITY(1,1) PRIMARY KEY,
+    supplier_code      VARCHAR(30)   NOT NULL UNIQUE,
+    business_name      NVARCHAR(180) NOT NULL,
+    tax_id             VARCHAR(20)   NOT NULL UNIQUE, -- RUC / Tax ID
+    category           NVARCHAR(80)  NOT NULL,
+    std_lead_time_days INT           NOT NULL CHECK (std_lead_time_days >= 0),
+    status             VARCHAR(20)   NOT NULL DEFAULT 'PENDIENTE'
+                       CHECK (status IN ('PENDIENTE', 'HOMOLOGADO', 'BLOQUEADO', 'INACTIVO')),
+    quality_score      DECIMAL(5,2)  NOT NULL DEFAULT 0 CHECK (quality_score BETWEEN 0 AND 100),
+    otif_score         DECIMAL(5,2)  NOT NULL DEFAULT 0 CHECK (otif_score BETWEEN 0 AND 100),
+    compliance_score   DECIMAL(5,2)  NOT NULL DEFAULT 0 CHECK (compliance_score BETWEEN 0 AND 100),
+    overall_score      DECIMAL(5,2)  NOT NULL DEFAULT 0 CHECK (overall_score BETWEEN 0 AND 100),
+    created_at         DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+CREATE TABLE dbo.SupplierCertifications (
+    certification_id INT IDENTITY(1,1) PRIMARY KEY,
+    supplier_id      INT           NOT NULL REFERENCES dbo.Suppliers(supplier_id),
+    cert_type        NVARCHAR(80)  NOT NULL, -- ISO 22000, HACCP, BPM, DIGESA, ISO 20400
+    cert_code        VARCHAR(60)   NOT NULL,
+    issued_date      DATE          NOT NULL,
+    expiry_date      DATE          NOT NULL,
+    is_critical      BIT           NOT NULL DEFAULT 1,
+    status           VARCHAR(20)   NOT NULL DEFAULT 'VIGENTE'
+                     CHECK (status IN ('VIGENTE', 'VENCIDA', 'REVOCADA')),
+    CONSTRAINT CK_Cert_Dates CHECK (expiry_date >= issued_date)
+);
+
+CREATE TABLE dbo.SupplierOffers (
+    offer_id         INT IDENTITY(1,1) PRIMARY KEY,
+    supplier_id      INT           NOT NULL REFERENCES dbo.Suppliers(supplier_id),
+    material_id      INT           NOT NULL REFERENCES dbo.RawMaterials(material_id),
+    unit_price       DECIMAL(18,4) NOT NULL CHECK (unit_price > 0),
+    freight_cost     DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (freight_cost >= 0),
+    currency_code    CHAR(3)       NOT NULL DEFAULT 'PEN',
+    min_order_qty    DECIMAL(18,4) NOT NULL DEFAULT 1 CHECK (min_order_qty > 0),
+    max_capacity_qty DECIMAL(18,4) NOT NULL CHECK (max_capacity_qty >= min_order_qty),
+    lead_time_days   INT           NOT NULL CHECK (lead_time_days >= 0),
+    valid_until      DATE          NOT NULL,
+    is_active        BIT           NOT NULL DEFAULT 1
+);
+
+-- ============================================================================
+-- 4. ÓRDENES DE COMPRA DEL SUPERMERCADO - OCS (RF-01, RF-02, RF-03, T02)
+-- ============================================================================
+CREATE TABLE dbo.SupermarketOrders (
+    order_id                 BIGINT IDENTITY(1,1) PRIMARY KEY,
+    order_code               VARCHAR(50)   NOT NULL,
+    order_version            INT           NOT NULL DEFAULT 1 CHECK (order_version >= 1),
+    order_date               DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    required_date            DATE          NOT NULL,
+    promised_date            DATE          NULL,
+    confirmed_at             DATETIME2(3)  NULL,
+    destination_dc           NVARCHAR(120) NOT NULL,
+    priority                 TINYINT       NOT NULL DEFAULT 3 CHECK (priority BETWEEN 1 AND 5), -- 1 = Máxima
+    status                   VARCHAR(30)   NOT NULL DEFAULT 'RECIBIDA'
+                             CHECK (status IN (
+                                 'RECIBIDA', 'VALIDADA', 'CONFIRMADA', 'PLANIFICADA',
+                                 'EN_PRODUCCION', 'LISTA_PARA_DESPACHO', 'ASN_ENVIADO',
+                                 'DESPACHADA', 'CERRADA', 'RECHAZADA', 'BLOQUEADA', 'CANCELADA'
+                             )),
+    idempotent_response_json NVARCHAR(MAX) NULL, -- Respuesta guardada para T02 (idempotencia)
+    notes                    NVARCHAR(400) NULL,
+    created_by               INT           NOT NULL REFERENCES dbo.Users(user_id),
+    created_at               DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT UQ_SupermarketOrders_Idempotency UNIQUE (order_code, order_version)
+);
+
+CREATE TABLE dbo.SupermarketOrderItems (
+    order_item_id   BIGINT IDENTITY(1,1) PRIMARY KEY,
+    order_id        BIGINT        NOT NULL REFERENCES dbo.SupermarketOrders(order_id),
+    product_id      INT           NOT NULL REFERENCES dbo.Products(product_id),
+    requested_qty   DECIMAL(18,4) NOT NULL CHECK (requested_qty > 0),
+    confirmed_qty   DECIMAL(18,4) NULL     CHECK (confirmed_qty >= 0),
+    dispatched_qty  DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (dispatched_qty >= 0),
+    unit_of_measure VARCHAR(20)   NOT NULL,
+    unit_price      DECIMAL(18,4) NOT NULL CHECK (unit_price >= 0),
+    CONSTRAINT UQ_OrderItems_OrderProduct UNIQUE (order_id, product_id)
+);
+
+-- ============================================================================
+-- 5. APROVISIONAMIENTO: REQUISICIONES Y OCP (RF-06, RF-09, T03, T10)
+-- ============================================================================
+CREATE TABLE dbo.PurchaseRequisitions (
+    requisition_id       BIGINT IDENTITY(1,1) PRIMARY KEY,
+    req_code             VARCHAR(40)   NOT NULL UNIQUE,
+    supermarket_order_id BIGINT        NULL REFERENCES dbo.SupermarketOrders(order_id),
+    material_id          INT           NOT NULL REFERENCES dbo.RawMaterials(material_id),
+    required_qty         DECIMAL(18,4) NOT NULL CHECK (required_qty > 0),
+    required_date        DATE          NOT NULL,
+    trigger_reason       VARCHAR(30)   NOT NULL
+                         CHECK (trigger_reason IN ('DEFICIT_MRP', 'PUNTO_REPOSICION', 'MANUAL')),
+    status               VARCHAR(25)   NOT NULL DEFAULT 'ABIERTA'
+                         CHECK (status IN ('ABIERTA', 'COTIZADA', 'APROBADA', 'CONVERTIDA_OCP', 'CANCELADA')),
+    created_by           INT           NOT NULL REFERENCES dbo.Users(user_id),
+    created_at           DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+CREATE TABLE dbo.MaterialPurchaseOrders (
+    po_id          BIGINT IDENTITY(1,1) PRIMARY KEY,
+    po_code        VARCHAR(40)   NOT NULL UNIQUE,
+    requisition_id BIGINT        NULL REFERENCES dbo.PurchaseRequisitions(requisition_id),
+    supplier_id    INT           NOT NULL REFERENCES dbo.Suppliers(supplier_id),
+    issue_date     DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    expected_date  DATE          NOT NULL,
+    received_date  DATETIME2(3)  NULL,
+    total_amount   DECIMAL(18,2) NOT NULL DEFAULT 0 CHECK (total_amount >= 0),
+    status         VARCHAR(30)   NOT NULL DEFAULT 'PENDIENTE_APROBACION'
+                   CHECK (status IN (
+                       'PENDIENTE_APROBACION', 'APROBADA', 'EMITIDA',
+                       'EN_TRANSITO', 'RECIBIDA_PARCIAL', 'RECIBIDA', 'CANCELADA'
+                   )),
+    approved_by    INT           NULL REFERENCES dbo.Users(user_id),
+    approved_at    DATETIME2(3)  NULL,
+    created_by     INT           NOT NULL REFERENCES dbo.Users(user_id),
+    created_at     DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+CREATE TABLE dbo.MaterialPurchaseOrderItems (
+    po_item_id   BIGINT IDENTITY(1,1) PRIMARY KEY,
+    po_id        BIGINT        NOT NULL REFERENCES dbo.MaterialPurchaseOrders(po_id),
+    material_id  INT           NOT NULL REFERENCES dbo.RawMaterials(material_id),
+    ordered_qty  DECIMAL(18,4) NOT NULL CHECK (ordered_qty > 0),
+    received_qty DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (received_qty >= 0),
+    unit_price   DECIMAL(18,4) NOT NULL CHECK (unit_price > 0),
+    freight_cost DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (freight_cost >= 0)
+);
+
+-- ============================================================================
+-- 6. INVENTARIO POR LOTES Y RESERVAS ATÓMICAS (RF-05, RF-10, RNF-01, T09)
+-- ============================================================================
+CREATE TABLE dbo.MaterialBatches (
+    batch_id           BIGINT IDENTITY(1,1) PRIMARY KEY,
+    batch_code         VARCHAR(50)   NOT NULL UNIQUE,
+    material_id        INT           NOT NULL REFERENCES dbo.RawMaterials(material_id),
+    supplier_id        INT           NOT NULL REFERENCES dbo.Suppliers(supplier_id),
+    po_id              BIGINT        NULL REFERENCES dbo.MaterialPurchaseOrders(po_id),
+    source_document    VARCHAR(60)   NOT NULL, -- Guía de remisión / Factura origen
+    received_qty       DECIMAL(18,4) NOT NULL CHECK (received_qty > 0),
+    stock_qty          DECIMAL(18,4) NOT NULL CHECK (stock_qty >= 0),
+    reserved_qty       DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (reserved_qty >= 0),
+    received_date      DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    expiry_date        DATE          NULL,
+    warehouse_location VARCHAR(40)   NOT NULL DEFAULT 'ZONA-RECEPCION',
+    qa_status          VARCHAR(20)   NOT NULL DEFAULT 'EN_INSPECCION'
+                       CHECK (qa_status IN ('EN_INSPECCION', 'LIBERADO', 'BLOQUEADO', 'RECHAZADO', 'VENCIDO', 'AGOTADO')),
+    CONSTRAINT CK_MaterialBatches_NoOverReserve CHECK (reserved_qty <= stock_qty)
+);
+
+CREATE TABLE dbo.MaterialReservations (
+    reservation_id       BIGINT IDENTITY(1,1) PRIMARY KEY,
+    supermarket_order_id BIGINT        NOT NULL REFERENCES dbo.SupermarketOrders(order_id),
+    material_id          INT           NOT NULL REFERENCES dbo.RawMaterials(material_id),
+    material_batch_id    BIGINT        NOT NULL REFERENCES dbo.MaterialBatches(batch_id),
+    reserved_qty         DECIMAL(18,4) NOT NULL CHECK (reserved_qty > 0),
+    status               VARCHAR(20)   NOT NULL DEFAULT 'ACTIVA'
+                         CHECK (status IN ('ACTIVA', 'CONSUMIDA', 'LIBERADA')),
+    created_by           INT           NOT NULL REFERENCES dbo.Users(user_id),
+    created_at           DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+-- ============================================================================
+-- 7. PLANTA, PRODUCCIÓN Y TRAZABILIDAD LOTE-A-LOTE (RF-12, RF-13, T05)
+-- ============================================================================
+CREATE TABLE dbo.ProductionLines (
+    line_id              INT IDENTITY(1,1) PRIMARY KEY,
+    line_code            VARCHAR(20)   NOT NULL UNIQUE,
+    line_name            NVARCHAR(100) NOT NULL,
+    daily_capacity_units DECIMAL(18,4) NOT NULL CHECK (daily_capacity_units > 0),
+    daily_capacity_hours DECIMAL(5,2)  NOT NULL CHECK (daily_capacity_hours > 0 AND daily_capacity_hours <= 24),
+    status               VARCHAR(20)   NOT NULL DEFAULT 'ACTIVA'
+                         CHECK (status IN ('ACTIVA', 'MANTENIMIENTO', 'INACTIVA'))
+);
+
+CREATE TABLE dbo.ProductionOrders (
+    production_order_id  BIGINT IDENTITY(1,1) PRIMARY KEY,
+    op_code              VARCHAR(40)   NOT NULL UNIQUE,
+    supermarket_order_id BIGINT        NOT NULL REFERENCES dbo.SupermarketOrders(order_id),
+    product_id           INT           NOT NULL REFERENCES dbo.Products(product_id),
+    line_id              INT           NOT NULL REFERENCES dbo.ProductionLines(line_id),
+    planned_qty          DECIMAL(18,4) NOT NULL CHECK (planned_qty > 0),
+    produced_qty         DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (produced_qty >= 0),
+    waste_qty            DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (waste_qty >= 0),
+    due_date             DATE          NOT NULL, -- Clave para algoritmo EDD
+    planned_start        DATETIME2(3)  NOT NULL,
+    planned_end          DATETIME2(3)  NOT NULL,
+    actual_start         DATETIME2(3)  NULL,
+    actual_end           DATETIME2(3)  NULL,
+    priority             TINYINT       NOT NULL DEFAULT 3 CHECK (priority BETWEEN 1 AND 5),
+    status               VARCHAR(25)   NOT NULL DEFAULT 'PLANIFICADA'
+                         CHECK (status IN ('PLANIFICADA', 'LIBERADA', 'EN_PROCESO', 'PAUSADA', 'TERMINADA', 'CANCELADA')),
+    CONSTRAINT CK_ProdOrder_Dates CHECK (planned_end >= planned_start)
+);
+
+CREATE TABLE dbo.FinishedProductBatches (
+    finished_batch_id   BIGINT IDENTITY(1,1) PRIMARY KEY,
+    batch_code          VARCHAR(50)   NOT NULL UNIQUE,
+    production_order_id BIGINT        NOT NULL REFERENCES dbo.ProductionOrders(production_order_id),
+    product_id          INT           NOT NULL REFERENCES dbo.Products(product_id),
+    produced_qty        DECIMAL(18,4) NOT NULL CHECK (produced_qty > 0),
+    available_qty       DECIMAL(18,4) NOT NULL CHECK (available_qty >= 0 AND available_qty <= produced_qty),
+    production_date     DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    expiry_date         DATE          NULL,
+    qa_status           VARCHAR(20)   NOT NULL DEFAULT 'EN_INSPECCION'
+                        CHECK (qa_status IN ('EN_INSPECCION', 'LIBERADO', 'BLOQUEADO', 'RECHAZADO', 'DESPACHADO'))
+);
+
+CREATE TABLE dbo.ProductionConsumptions (
+    consumption_id      BIGINT IDENTITY(1,1) PRIMARY KEY,
+    production_order_id BIGINT        NOT NULL REFERENCES dbo.ProductionOrders(production_order_id),
+    material_batch_id   BIGINT        NOT NULL REFERENCES dbo.MaterialBatches(batch_id),
+    finished_batch_id   BIGINT        NULL     REFERENCES dbo.FinishedProductBatches(finished_batch_id),
+    consumed_qty        DECIMAL(18,4) NOT NULL CHECK (consumed_qty > 0),
+    actual_waste_qty    DECIMAL(18,4) NOT NULL DEFAULT 0 CHECK (actual_waste_qty >= 0),
+    consumed_at         DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    recorded_by         INT           NOT NULL REFERENCES dbo.Users(user_id)
+);
+
+-- ============================================================================
+-- 8. CONTROL DE CALIDAD Y NO CONFORMIDADES / CAPA (RF-11, RF-14, T06, T07)
+-- ============================================================================
+CREATE TABLE dbo.QualityInspections (
+    inspection_id     BIGINT IDENTITY(1,1) PRIMARY KEY,
+    lot_type          VARCHAR(25)   NOT NULL CHECK (lot_type IN ('MATERIA_PRIMA', 'PRODUCTO_TERMINADO')),
+    material_batch_id BIGINT        NULL REFERENCES dbo.MaterialBatches(batch_id),
+    finished_batch_id BIGINT        NULL REFERENCES dbo.FinishedProductBatches(finished_batch_id),
+    criteria          NVARCHAR(250) NOT NULL,
+    result            VARCHAR(20)   NOT NULL CHECK (result IN ('APROBADO', 'RECHAZADO', 'CONDICIONADO')),
+    disposition       VARCHAR(30)   NOT NULL
+                      CHECK (disposition IN ('LIBERAR', 'BLOQUEAR', 'REPROCESO', 'DESCARTE', 'DEVOLUCION_PROVEEDOR')),
+    evidence          NVARCHAR(300) NULL,
+    reason            NVARCHAR(400) NOT NULL,
+    inspector_id      INT           NOT NULL REFERENCES dbo.Users(user_id),
+    inspected_at      DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_QA_ExactOneBatch CHECK (
+        (lot_type = 'MATERIA_PRIMA'      AND material_batch_id IS NOT NULL AND finished_batch_id IS NULL) OR
+        (lot_type = 'PRODUCTO_TERMINADO' AND finished_batch_id IS NOT NULL AND material_batch_id IS NULL)
+    )
+);
+
+CREATE TABLE dbo.NonConformitiesCapa (
+    capa_id           BIGINT IDENTITY(1,1) PRIMARY KEY,
+    nc_code           VARCHAR(40)   NOT NULL UNIQUE,
+    inspection_id     BIGINT        NOT NULL REFERENCES dbo.QualityInspections(inspection_id),
+    severity          VARCHAR(15)   NOT NULL CHECK (severity IN ('BAJA', 'MEDIA', 'ALTA', 'CRITICA')),
+    description       NVARCHAR(400) NOT NULL,
+    root_cause        NVARCHAR(400) NULL,
+    corrective_action NVARCHAR(400) NOT NULL,
+    owner_user_id     INT           NOT NULL REFERENCES dbo.Users(user_id),
+    due_date          DATE          NOT NULL,
+    closed_at         DATETIME2(3)  NULL,
+    status            VARCHAR(20)   NOT NULL DEFAULT 'ABIERTA'
+                      CHECK (status IN ('ABIERTA', 'EN_PROCESO', 'VERIFICADA', 'CERRADA'))
+);
+
+-- ============================================================================
+-- 9. DESPACHO, UNIDADES LOGÍSTICAS SSCC Y ASN (RF-15, RF-16, T07, T08)
+-- ============================================================================
+CREATE TABLE dbo.ShipmentsAsn (
+    shipment_id            BIGINT IDENTITY(1,1) PRIMARY KEY,
+    asn_code               VARCHAR(40)   NOT NULL UNIQUE,
+    supermarket_order_id   BIGINT        NOT NULL REFERENCES dbo.SupermarketOrders(order_id),
+    carrier_name           NVARCHAR(120) NOT NULL,
+    vehicle_plate          VARCHAR(20)   NULL,
+    destination_dc         NVARCHAR(120) NOT NULL,
+    scheduled_dispatch_at  DATETIME2(3)  NOT NULL,
+    asn_sent_at            DATETIME2(3)  NULL,
+    dispatched_at          DATETIME2(3)  NULL,
+    allow_partial_delivery BIT           NOT NULL DEFAULT 0, -- Control para T08
+    status                 VARCHAR(25)   NOT NULL DEFAULT 'EN_PREPARACION'
+                           CHECK (status IN ('EN_PREPARACION', 'VALIDADO', 'ASN_ENVIADO', 'DESPACHADO', 'ENTREGADO', 'RECHAZADO')),
+    edi_payload_json       NVARCHAR(MAX) NULL,
+    created_by             INT           NOT NULL REFERENCES dbo.Users(user_id),
+    created_at             DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME()
+);
+
+CREATE TABLE dbo.LogisticUnitsSscc (
+    sscc_id           BIGINT IDENTITY(1,1) PRIMARY KEY,
+    sscc_code         CHAR(18)      NOT NULL UNIQUE, -- Estándar GS1 SSCC-18
+    shipment_id       BIGINT        NOT NULL REFERENCES dbo.ShipmentsAsn(shipment_id),
+    finished_batch_id BIGINT        NOT NULL REFERENCES dbo.FinishedProductBatches(finished_batch_id),
+    unit_type         VARCHAR(20)   NOT NULL DEFAULT 'PALLET'
+                      CHECK (unit_type IN ('PALLET', 'CONTENEDOR', 'CAJA_MASTER')),
+    quantity_units    DECIMAL(18,4) NOT NULL CHECK (quantity_units > 0),
+    gross_weight_kg   DECIMAL(10,2) NULL     CHECK (gross_weight_kg > 0),
+    status            VARCHAR(20)   NOT NULL DEFAULT 'ARMADO'
+                      CHECK (status IN ('ARMADO', 'ETIQUETADO', 'CARGADO', 'DESPACHADO'))
+);
+
+-- ============================================================================
+-- 10. ALERTAS OPERATIVAS (RF-18, T10)
+-- ============================================================================
+CREATE TABLE dbo.OperationalAlerts (
+    alert_id     BIGINT IDENTITY(1,1) PRIMARY KEY,
+    alert_type   VARCHAR(35)   NOT NULL CHECK (alert_type IN (
+                     'STOCK_CRITICO', 'RETRASO_PROVEEDOR', 'PROVEEDOR_BLOQUEADO',
+                     'CERTIFICACION_VENCIDA', 'LOTE_VENCIDO', 'RIESGO_INCUMPLIMIENTO', 'CALIDAD_RECHAZO'
+                 )),
+    severity     VARCHAR(15)   NOT NULL CHECK (severity IN ('INFO', 'WARNING', 'CRITICAL')),
+    entity_name  VARCHAR(60)   NOT NULL,
+    entity_id    BIGINT        NOT NULL,
+    message      NVARCHAR(400) NOT NULL,
+    status       VARCHAR(20)   NOT NULL DEFAULT 'ACTIVA'
+                 CHECK (status IN ('ACTIVA', 'RECONOCIDA', 'RESUELTA')),
+    created_at   DATETIME2(3)  NOT NULL DEFAULT SYSUTCDATETIME(),
+    resolved_by  INT           NULL REFERENCES dbo.Users(user_id),
+    resolved_at  DATETIME2(3)  NULL
+);
+
+-- ============================================================================
+-- 11. ÍNDICES DE RENDIMIENTO E INTEGRIDAD (RNF-01, RNF-04, FEFO, EDD)
+-- ============================================================================
+-- Impide que una orden reserve dos veces de forma activa el mismo lote (RNF-01)
+CREATE UNIQUE INDEX UX_Reservations_ActiveOrderBatch
+    ON dbo.MaterialReservations(supermarket_order_id, material_batch_id)
+    WHERE status = 'ACTIVA';
+
+-- Acelera búsqueda FEFO: lotes liberados ordenados por fecha de vencimiento (T09)
+CREATE INDEX IX_MaterialBatches_Fefo
+    ON dbo.MaterialBatches(material_id, qa_status, expiry_date)
+    INCLUDE (stock_qty, reserved_qty, batch_code);
+
+-- Acelera secuenciación EDD por línea y fecha prometida (T05)
+CREATE INDEX IX_ProductionOrders_Edd
+    ON dbo.ProductionOrders(line_id, status, due_date, priority);
+
+-- Acelera filtrado de ofertas de proveedores por material (RF-08)
+CREATE INDEX IX_SupplierOffers_MaterialActive
+    ON dbo.SupplierOffers(material_id, is_active, valid_until)
+    INCLUDE (supplier_id, unit_price, freight_cost, lead_time_days);
+
+-- Acelera consulta de auditoría y alertas en el dashboard
+CREATE INDEX IX_AuditLogs_Entity ON dbo.AuditLogs(entity_name, entity_id, changed_at DESC);
+CREATE INDEX IX_Alerts_Active    ON dbo.OperationalAlerts(status, severity, created_at DESC);
+GO
+
+```
+
+---
+
+## Script 2: `02_views_and_procedures.sql` (Vistas KPI, Trazabilidad y SPs atómicos)
+
+Este script implementa tus **7 KPIs**, el **árbol de trazabilidad lote-a-lote** y dos **Stored Procedures con bloqueo de filas (`UPDLOCK, ROWLOCK`)** para garantizar integridad real en reservas FEFO y candado QA en despachos ASN:
+
+```sql
+USE SupermercadoSCM;
+GO
+
+-- ============================================================================
+-- VISTA 1: Stock realmente apto para MRP (solo LIBERADO y NO VENCIDO)
+-- ============================================================================
+CREATE OR ALTER VIEW dbo.vw_StockAptoMRP AS
+SELECT
+    rm.material_id,
+    rm.material_code,
+    rm.name AS material_name,
+    rm.unit_of_measure,
+    rm.reorder_point,
+    rm.safety_stock,
+    ISNULL(SUM(mb.stock_qty), 0)                     AS stock_liberado_total,
+    ISNULL(SUM(mb.reserved_qty), 0)                  AS stock_reservado_total,
+    ISNULL(SUM(mb.stock_qty - mb.reserved_qty), 0)   AS stock_disponible_neto,
+    CASE
+        WHEN ISNULL(SUM(mb.stock_qty - mb.reserved_qty), 0) <= rm.reorder_point THEN 1
+        ELSE 0
+    END AS requiere_reposicion
+FROM dbo.RawMaterials rm
+LEFT JOIN dbo.MaterialBatches mb
+    ON mb.material_id = rm.material_id
+   AND mb.qa_status = 'LIBERADO'
+   AND mb.stock_qty > 0
+   AND (mb.expiry_date IS NULL OR mb.expiry_date > CAST(SYSUTCDATETIME() AS DATE))
+WHERE rm.is_active = 1
+GROUP BY
+    rm.material_id, rm.material_code, rm.name,
+    rm.unit_of_measure, rm.reorder_point, rm.safety_stock;
+GO
+
+-- ============================================================================
+-- VISTA 2: Trazabilidad completa Lote-a-Lote (Orden -> MP -> OP -> PT -> ASN)
+-- ============================================================================
+CREATE OR ALTER VIEW dbo.vw_TrazabilidadLoteALote AS
+SELECT
+    so.order_code,
+    so.status              AS order_status,
+    p.sku,
+    p.gtin,
+    p.name                 AS product_name,
+    po.op_code,
+    mb.batch_code          AS raw_material_batch,
+    rm.material_code,
+    s.business_name        AS raw_material_supplier,
+    pc.consumed_qty,
+    fb.batch_code          AS finished_product_batch,
+    fb.qa_status           AS finished_qa_status,
+    lu.sscc_code,
+    sa.asn_code,
+    sa.status              AS shipment_status
+FROM dbo.SupermarketOrders so
+JOIN dbo.ProductionOrders po        ON po.supermarket_order_id = so.order_id
+JOIN dbo.Products p                 ON p.product_id = po.product_id
+LEFT JOIN dbo.ProductionConsumptions pc ON pc.production_order_id = po.production_order_id
+LEFT JOIN dbo.MaterialBatches mb    ON mb.batch_id = pc.material_batch_id
+LEFT JOIN dbo.RawMaterials rm       ON rm.material_id = mb.material_id
+LEFT JOIN dbo.Suppliers s           ON s.supplier_id = mb.supplier_id
+LEFT JOIN dbo.FinishedProductBatches fb ON fb.production_order_id = po.production_order_id
+LEFT JOIN dbo.LogisticUnitsSscc lu  ON lu.finished_batch_id = fb.finished_batch_id
+LEFT JOIN dbo.ShipmentsAsn sa       ON sa.shipment_id = lu.shipment_id;
+GO
+
+-- ============================================================================
+-- VISTA 3: Matriz de los 7 KPIs del proyecto (devuelve NULL si denominador = 0)
+-- ============================================================================
+CREATE OR ALTER VIEW dbo.vw_KpisResumen AS
+WITH OrderStats AS (
+    SELECT
+        COUNT(*) AS total_orders,
+        SUM(CASE
+            WHEN status IN ('DESPACHADA', 'CERRADA')
+             AND promised_date IS NOT NULL
+             AND promised_date <= required_date THEN 1 ELSE 0
+        END) AS otif_orders,
+        AVG(CAST(DATEDIFF(MINUTE, order_date, confirmed_at) AS DECIMAL(18,2))) AS avg_confirm_minutes
+    FROM dbo.SupermarketOrders
+    WHERE status NOT IN ('RECHAZADA', 'CANCELADA')
+),
+FillStats AS (
+    SELECT
+        SUM(requested_qty)  AS total_requested,
+        SUM(dispatched_qty) AS total_dispatched
+    FROM dbo.SupermarketOrderItems
+),
+DefectStats AS (
+    SELECT
+        COUNT(*) AS total_batches,
+        SUM(CASE WHEN qa_status IN ('RECHAZADO', 'BLOQUEADO') THEN 1 ELSE 0 END) AS rejected_batches
+    FROM dbo.MaterialBatches
+),
+PoLeadTime AS (
+    SELECT
+        AVG(CAST(DATEDIFF(DAY, issue_date, received_date) AS DECIMAL(18,2))) AS avg_purchase_lead_days
+    FROM dbo.MaterialPurchaseOrders
+    WHERE received_date IS NOT NULL
+),
+PlanStats AS (
+    SELECT
+        COUNT(*) AS total_planned_ops,
+        SUM(CASE WHEN status = 'TERMINADA' AND actual_end <= planned_end THEN 1 ELSE 0 END) AS on_plan_ops
+    FROM dbo.ProductionOrders
+    WHERE status <> 'CANCELADA'
+),
+StockoutStats AS (
+    SELECT
+        COUNT(*) AS total_reqs,
+        SUM(CASE WHEN trigger_reason = 'DEFICIT_MRP' THEN 1 ELSE 0 END) AS stockout_reqs
+    FROM dbo.PurchaseRequisitions
+)
+SELECT
+    CAST(100.0 * o.otif_orders / NULLIF(o.total_orders, 0) AS DECIMAL(6,2))            AS otif_pct,
+    CAST(100.0 * f.total_dispatched / NULLIF(f.total_requested, 0) AS DECIMAL(6,2))    AS fill_rate_pct,
+    CAST(100.0 * d.rejected_batches / NULLIF(d.total_batches, 0) AS DECIMAL(6,2))      AS supplier_defect_rate_pct,
+    CAST(pl.avg_purchase_lead_days AS DECIMAL(8,2))                                     AS avg_purchase_lead_time_days,
+    CAST(100.0 * ps.on_plan_ops / NULLIF(ps.total_planned_ops, 0) AS DECIMAL(6,2))     AS plan_adherence_pct,
+    CAST(100.0 * st.stockout_reqs / NULLIF(st.total_reqs, 0) AS DECIMAL(6,2))          AS stockout_rate_pct,
+    CAST(o.avg_confirm_minutes AS DECIMAL(10,2))                                        AS avg_confirmation_minutes
+FROM OrderStats o
+CROSS JOIN FillStats f
+CROSS JOIN DefectStats d
+CROSS JOIN PoLeadTime pl
+CROSS JOIN PlanStats ps
+CROSS JOIN StockoutStats st;
+GO
+
+-- ============================================================================
+-- SP 1: Reserva atómica de materia prima por orden usando FEFO (RNF-01, T01, T09)
+-- ============================================================================
+CREATE OR ALTER PROCEDURE dbo.sp_ReservarStockFefo
+    @SupermarketOrderId BIGINT,
+    @MaterialId         INT,
+    @RequiredQty        DECIMAL(18,4),
+    @UserId             INT,
+    @DeficitQty         DECIMAL(18,4) OUTPUT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @Remaining DECIMAL(18,4) = @RequiredQty;
+    DECLARE @BatchId   BIGINT;
+    DECLARE @Available DECIMAL(18,4);
+    DECLARE @ToReserve DECIMAL(18,4);
+
+    BEGIN TRANSACTION;
+
+    -- Evita doble reserva para el mismo pedido y material
+    IF EXISTS (
+        SELECT 1
+        FROM dbo.MaterialReservations
+        WHERE supermarket_order_id = @SupermarketOrderId
+          AND material_id = @MaterialId
+          AND status = 'ACTIVA'
+    )
+    BEGIN
+        ROLLBACK TRANSACTION;
+        THROW 50001, 'La orden ya posee una reserva activa para este material (RNF-01).', 1;
+    END
+
+    -- Cursor FEFO con bloqueo de fila (UPDLOCK, ROWLOCK) para concurrencia ACID
+    DECLARE cur_fefo CURSOR LOCAL FAST_FORWARD FOR
+        SELECT batch_id, (stock_qty - reserved_qty) AS available_qty
+        FROM dbo.MaterialBatches WITH (UPDLOCK, ROWLOCK)
+        WHERE material_id = @MaterialId
+          AND qa_status = 'LIBERADO'
+          AND (stock_qty - reserved_qty) > 0
+          AND (expiry_date IS NULL OR expiry_date > CAST(SYSUTCDATETIME() AS DATE))
+        ORDER BY
+            CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END,
+            expiry_date ASC,
+            batch_id ASC;
+
+    OPEN cur_fefo;
+    FETCH NEXT FROM cur_fefo INTO @BatchId, @Available;
+
+    WHILE @@FETCH_STATUS = 0 AND @Remaining > 0
+    BEGIN
+        SET @ToReserve = CASE WHEN @Available >= @Remaining THEN @Remaining ELSE @Available END;
+
+        UPDATE dbo.MaterialBatches
+        SET reserved_qty = reserved_qty + @ToReserve
+        WHERE batch_id = @BatchId;
+
+        INSERT INTO dbo.MaterialReservations (
+            supermarket_order_id, material_id, material_batch_id, reserved_qty, status, created_by
+        )
+        VALUES (
+            @SupermarketOrderId, @MaterialId, @BatchId, @ToReserve, 'ACTIVA', @UserId
+        );
+
+        SET @Remaining = @Remaining - @ToReserve;
+        FETCH NEXT FROM cur_fefo INTO @BatchId, @Available;
+    END
+
+    CLOSE cur_fefo;
+    DEALLOCATE cur_fefo;
+
+    SET @DeficitQty = @Remaining;
+
+    INSERT INTO dbo.AuditLogs (entity_name, entity_id, action_name, new_status, reason, changed_by)
+    VALUES (
+        'SupermarketOrders',
+        @SupermarketOrderId,
+        'RESERVA_FEFO',
+        CASE WHEN @DeficitQty = 0 THEN 'RESERVADO_COMPLETO' ELSE 'RESERVADO_PARCIAL' END,
+        CONCAT('Material ID ', @MaterialId, ': solicitado ', @RequiredQty, ', déficit ', @DeficitQty),
+        @UserId
+    );
+
+    COMMIT TRANSACTION;
+END;
+GO
+
+-- ============================================================================
+-- SP 2: Validar candado de Calidad (T07) y cantidades (T08) antes de emitir ASN
+-- ============================================================================
+CREATE OR ALTER PROCEDURE dbo.sp_ValidarYEmitirAsn
+    @ShipmentId BIGINT,
+    @UserId     INT
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @OrderId        BIGINT;
+    DECLARE @AllowPartial   BIT;
+    DECLARE @RequestedTotal DECIMAL(18,4);
+    DECLARE @PackedTotal    DECIMAL(18,4);
+
+    BEGIN TRANSACTION;
+
+    SELECT
+        @OrderId = supermarket_order_id,
+        @AllowPartial = allow_partial_delivery
+    FROM dbo.ShipmentsAsn WITH (UPDLOCK)
+    WHERE shipment_id = @ShipmentId;
+
+    IF @OrderId IS NULL
+    BEGIN
+        ROLLBACK TRANSACTION;
+        THROW 50002, 'El despacho/ASN especificado no existe.', 1;
+    END
+
+    -- Candado T07: ningún lote PT sin liberación QA puede salir
+    IF EXISTS (
+        SELECT 1
+        FROM dbo.LogisticUnitsSscc lu
+        JOIN dbo.FinishedProductBatches fb ON fb.finished_batch_id = lu.finished_batch_id
+        WHERE lu.shipment_id = @ShipmentId
+          AND fb.qa_status <> 'LIBERADO'
+    )
+    BEGIN
+        ROLLBACK TRANSACTION;
+        THROW 50003, 'Bloqueo QA (T07): existen lotes de producto terminado no liberados por Calidad.', 1;
+    END
+
+    SELECT @RequestedTotal = ISNULL(SUM(requested_qty), 0)
+    FROM dbo.SupermarketOrderItems
+    WHERE order_id = @OrderId;
+
+    SELECT @PackedTotal = ISNULL(SUM(quantity_units), 0)
+    FROM dbo.LogisticUnitsSscc
+    WHERE shipment_id = @ShipmentId;
+
+    -- Candado T08: no despachar en exceso ni entregas parciales sin autorización
+    IF @PackedTotal <= 0 OR @PackedTotal > @RequestedTotal
+    BEGIN
+        ROLLBACK TRANSACTION;
+        THROW 50004, 'Inconsistencia de cantidad (T08): el total embalado excede la orden o es cero.', 1;
+    END
+
+    IF @PackedTotal < @RequestedTotal AND @AllowPartial = 0
+    BEGIN
+        ROLLBACK TRANSACTION;
+        THROW 50005, 'Inconsistencia de cantidad (T08): entrega parcial no autorizada para esta orden.', 1;
+    END
+
+    UPDATE dbo.ShipmentsAsn
+    SET status = 'ASN_ENVIADO',
+        asn_sent_at = SYSUTCDATETIME()
+    WHERE shipment_id = @ShipmentId;
+
+    UPDATE dbo.SupermarketOrders
+    SET status = 'ASN_ENVIADO'
+    WHERE order_id = @OrderId;
+
+    INSERT INTO dbo.AuditLogs (entity_name, entity_id, action_name, previous_status, new_status, reason, changed_by)
+    VALUES (
+        'ShipmentsAsn', @ShipmentId, 'EMITIR_ASN', 'VALIDADO', 'ASN_ENVIADO',
+        CONCAT('ASN validado por QA y cantidad (', @PackedTotal, ' / ', @RequestedTotal, ')'),
+        @UserId
+    );
+
+    COMMIT TRANSACTION;
+END;
+GO
+
+```
+
+---
+
+## Script 3: `03_seed_demo.sql` (Datos iniciales listos para probar T01–T10)
+
+Este carga tus **8 roles**, **usuarios de prueba**, **productos con GTIN**, **receta BOM**, **proveedores (homologado, alternativo, bloqueado para T04 y retrasado para T10)**, **lotes con distintas fechas de caducidad (FEFO T09)** y **líneas de producción (EDD T05)**:
+
+```sql
+USE SupermercadoSCM;
+GO
+
+-- 1. Roles del documento (RNF-02)
+INSERT INTO dbo.Roles (role_code, role_name, description) VALUES
+('SUPERMARKET_BUYER', 'Comprador Supermercado', 'Emite OCS y recibe confirmaciones/excepciones'),
+('ADMIN',             'Administrador Proveedor', 'Configura empresa, contratos, usuarios y parámetros'),
+('PLANNER',           'Planificador Producción', 'Ejecuta MRP y programa líneas de producción'),
+('PROCUREMENT',       'Analista de Compras',     'Gestiona requisiciones, scoring y aprueba OCP'),
+('RAW_SUPPLIER',      'Proveedor Materia Prima', 'Confirma abastecimiento y despacha insumos'),
+('WAREHOUSE',         'Almacén',                 'Registra recepciones, lotes, ubicaciones y consumos'),
+('QUALITY',           'Calidad (QA)',            'Inspecciona lotes MP/PT, libera/bloquea y gestiona CAPA'),
+('LOGISTICS',         'Logística y Despacho',    'Consolida pallets, genera SSCC y transmite ASN');
+
+-- 2. Usuarios demo (password_hash placeholder para reemplazar por hash real en ASP.NET)
+INSERT INTO dbo.Users (role_id, full_name, email, password_hash) VALUES
+((SELECT role_id FROM dbo.Roles WHERE role_code = 'ADMIN'),       N'Nestor Huaylla',    N'admin@scm-demo.pe',     N'HASH_DEMO_ADMIN'),
+((SELECT role_id FROM dbo.Roles WHERE role_code = 'PLANNER'),     N'Milagros Chachaque',N'planner@scm-demo.pe',   N'HASH_DEMO_PLANNER'),
+((SELECT role_id FROM dbo.Roles WHERE role_code = 'PROCUREMENT'), N'Cristhian Jallo',   N'compras@scm-demo.pe',   N'HASH_DEMO_PROC'),
+((SELECT role_id FROM dbo.Roles WHERE role_code = 'QUALITY'),     N'Johan Quispe',      N'calidad@scm-demo.pe',   N'HASH_DEMO_QA'),
+((SELECT role_id FROM dbo.Roles WHERE role_code = 'WAREHOUSE'),   N'Operador Almacén',  N'almacen@scm-demo.pe',   N'HASH_DEMO_WH'),
+((SELECT role_id FROM dbo.Roles WHERE role_code = 'LOGISTICS'),   N'Operador Despacho', N'logistica@scm-demo.pe', N'HASH_DEMO_LOG');
+
+-- 3. Productos terminados con GTIN (GS1)
+INSERT INTO dbo.Products (sku, gtin, name, description, unit_of_measure, std_prod_minutes_per_unit) VALUES
+('PT-YOG-1L', '7750123456001', N'Yogurt Griego Natural 1L',   N'Botella PET 1L refrigerada', 'UND', 0.45),
+('PT-PAN-500','7750123456002', N'Pan Integral Multisemilla',  N'Bolsa 500g rebanado',        'UND', 0.30),
+('PT-JUG-1L', '7750123456003', N'Néctar de Durazno 1L',       N'Tetra Pak 1L pasteurizado',  'UND', 0.35);
+
+-- 4. Materias primas (con punto de reposición y stock de seguridad)
+INSERT INTO dbo.RawMaterials (material_code, name, unit_of_measure, reorder_point, safety_stock, avg_daily_demand, std_lead_time_days, is_perishable) VALUES
+('MP-LECHE',  N'Leche Fresca Entera',        'LT',  500.0, 200.0, 150.0, 2, 1),
+('MP-CULT',   N'Cultivo Láctico Probiótico', 'KG',   15.0,   5.0,   3.0, 3, 1),
+('MP-ENV1L',  N'Botella PET 1L con Tapa',    'UND', 600.0, 200.0, 200.0, 2, 0),
+('MP-HARINA', N'Harina Integral de Trigo',   'KG',  300.0, 100.0,  80.0, 3, 1),
+('MP-PULPA',  N'Pulpa de Durazno Aséptica',  'KG',  250.0,  80.0,  60.0, 4, 1);
+
+-- 5. Recetas BOM (con merma estándar)
+INSERT INTO dbo.ProductBom (product_id, material_id, qty_per_unit, std_waste_pct) VALUES
+((SELECT product_id FROM dbo.Products WHERE sku = 'PT-YOG-1L'),  (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'),  0.95, 0.03),
+((SELECT product_id FROM dbo.Products WHERE sku = 'PT-YOG-1L'),  (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-CULT'),   0.02, 0.01),
+((SELECT product_id FROM dbo.Products WHERE sku = 'PT-YOG-1L'),  (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-ENV1L'),  1.00, 0.02),
+((SELECT product_id FROM dbo.Products WHERE sku = 'PT-PAN-500'), (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-HARINA'), 0.42, 0.04),
+((SELECT product_id FROM dbo.Products WHERE sku = 'PT-JUG-1L'),  (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-PULPA'),  0.35, 0.03),
+((SELECT product_id FROM dbo.Products WHERE sku = 'PT-JUG-1L'),  (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-ENV1L'),  1.00, 0.02);
+
+-- 6. Proveedores de Materia Prima (incluye caso T04 bloqueado y T10 bajo desempeño)
+INSERT INTO dbo.Suppliers (supplier_code, business_name, tax_id, category, std_lead_time_days, status, quality_score, otif_score, compliance_score, overall_score) VALUES
+('PROV-01', N'Ganadera Altiplano S.A.C.',     '20510000101', N'Lácteos',   2, 'HOMOLOGADO', 96.0, 94.0, 95.0, 92.4),
+('PROV-02', N'Lácteos del Sur E.I.R.L.',      '20510000102', N'Lácteos',   3, 'HOMOLOGADO', 89.0, 88.0, 90.0, 86.1),
+('PROV-03', N'Insumos Rápidos Norte S.A.',    '20510000103', N'Lácteos',   1, 'BLOQUEADO',  62.0, 58.0, 50.0, 59.0), -- T04
+('PROV-04', N'Envases Industriales Perú S.A.','20510000104', N'Empaques',  2, 'HOMOLOGADO', 94.0, 92.0, 96.0, 91.8),
+('PROV-05', N'Agrofrutas Andinas S.R.L.',     '20510000105', N'Frutas',    5, 'HOMOLOGADO', 75.0, 64.0, 72.0, 70.5); -- T10
+
+-- 7. Certificaciones críticas (vigentes y una vencida para probar exclusión automática)
+INSERT INTO dbo.SupplierCertifications (supplier_id, cert_type, cert_code, issued_date, expiry_date, is_critical, status) VALUES
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-01'), N'ISO 22000', 'ISO22-2026-01', '2025-11-01', '2027-11-01', 1, 'VIGENTE'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-02'), N'HACCP',     'HACCP-2026-02', '2026-01-15', '2027-01-15', 1, 'VIGENTE'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-03'), N'ISO 22000', 'ISO22-2024-99', '2024-01-01', '2025-12-31', 1, 'VENCIDA'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-04'), N'BPM',       'BPM-2026-04',   '2026-02-01', '2027-02-01', 1, 'VIGENTE'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-05'), N'DIGESA',    'DIG-2026-05',   '2026-03-01', '2027-03-01', 1, 'VIGENTE');
+
+-- 8. Ofertas vigentes para el motor de Scoring Multicriterio
+INSERT INTO dbo.SupplierOffers (supplier_id, material_id, unit_price, freight_cost, min_order_qty, max_capacity_qty, lead_time_days, valid_until) VALUES
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-01'), (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'), 2.40, 120.0, 200, 5000, 2, '2027-06-30'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-02'), (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'), 2.25, 150.0, 200, 4000, 3, '2027-06-30'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-03'), (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'), 1.95,  80.0, 100, 6000, 1, '2027-06-30'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-04'), (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-ENV1L'), 0.45,  60.0, 500, 20000,2, '2027-06-30'),
+((SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-05'), (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-PULPA'), 5.80, 180.0, 100, 3000, 5, '2027-06-30');
+
+-- 9. Lotes de Materia Prima (distintas fechas para probar FEFO T09 y lote en cuarentena para T06)
+INSERT INTO dbo.MaterialBatches (batch_code, material_id, supplier_id, source_document, received_qty, stock_qty, reserved_qty, expiry_date, warehouse_location, qa_status) VALUES
+('LMP-LECHE-001', (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'), (SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-01'), 'GR-001-101', 600, 600, 0, '2026-12-03', 'CAMARA-FRIA-A1', 'LIBERADO'), -- Vence antes (FEFO #1)
+('LMP-LECHE-002', (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'), (SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-01'), 'GR-001-102', 900, 900, 0, '2026-12-18', 'CAMARA-FRIA-A2', 'LIBERADO'), -- Vence después (FEFO #2)
+('LMP-LECHE-003', (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-LECHE'), (SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-02'), 'GR-002-055', 400, 400, 0, '2026-12-20', 'CUARENTENA-QA',  'EN_INSPECCION'), -- Para T06
+('LMP-CULT-001',  (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-CULT'),  (SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-01'), 'GR-001-103',  40,  40, 0, '2027-02-15', 'CAMARA-FRIA-B1', 'LIBERADO'),
+('LMP-ENV-001',   (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-ENV1L'), (SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-04'), 'GR-004-210',2500,2500, 0, NULL,         'ALMACEN-SECO-01','LIBERADO'),
+('LMP-PULPA-001', (SELECT material_id FROM dbo.RawMaterials WHERE material_code = 'MP-PULPA'), (SELECT supplier_id FROM dbo.Suppliers WHERE supplier_code = 'PROV-05'), 'GR-005-019', 100, 100, 0, '2026-12-25', 'ALMACEN-SECO-03','LIBERADO'); -- Stock bajo para T03
+
+-- 10. Líneas de producción con capacidad finita (para EDD T05)
+INSERT INTO dbo.ProductionLines (line_code, line_name, daily_capacity_units, daily_capacity_hours, status) VALUES
+('LINEA-LAC-01', N'Línea Lácteos y Fermentados 1', 1500, 16.0, 'ACTIVA'),
+('LINEA-BEB-01', N'Línea Envasado Bebidas 1',      2000, 16.0, 'ACTIVA'),
+('LINEA-PAN-01', N'Línea Panificación 1',          1800, 14.0, 'ACTIVA');
+
+-- 11. Orden inicial de prueba del Supermercado (OCS)
+INSERT INTO dbo.SupermarketOrders (order_code, order_version, required_date, destination_dc, priority, status, created_by)
+VALUES ('OCS-2026-0001', 1, '2026-12-05', N'CD Lima Sur - Supermercado Central', 1, 'VALIDADA', 1);
+
+INSERT INTO dbo.SupermarketOrderItems (order_id, product_id, requested_qty, unit_of_measure, unit_price)
+VALUES (
+    (SELECT order_id FROM dbo.SupermarketOrders WHERE order_code = 'OCS-2026-0001'),
+    (SELECT product_id FROM dbo.Products WHERE sku = 'PT-YOG-1L'),
+    500, 'UND', 7.50
+);
+GO
+
+```
+
+---
+
+### Cómo probarlo al instante en SSMS (1 minuto)
+
+1. Ejecuta en orden: **`01_schema_and_indexes.sql`** → **`02_views_and_procedures.sql`** → **`03_seed_demo.sql`**.
+2. Corre esta comprobación rápida para ver el stock apto de MRP y la reserva FEFO funcionando en vivo:
+
+```sql
+USE SupermercadoSCM;
+SELECT * FROM dbo.vw_StockAptoMRP;
+SELECT * FROM dbo.vw_KpisResumen;
+
+-- Probar reserva atómica FEFO (consume primero LMP-LECHE-001 que vence el 03/12 antes que LMP-LECHE-002)
+DECLARE @deficit DECIMAL(18,4);
+EXEC dbo.sp_ReservarStockFefo
+    @SupermarketOrderId = 1,
+    @MaterialId = 1,
+    @RequiredQty = 700,
+    @UserId = 2,
+    @DeficitQty = @deficit OUTPUT;
+
+SELECT @deficit AS DeficitGenerado;
+SELECT batch_code, expiry_date, stock_qty, reserved_qty FROM dbo.MaterialBatches WHERE material_id = 1;
+
+```
+
+Si te corre todo en verde en tu servidor AWS, ¿seguimos ahora generando las **entidades en C# (`SupermercadoSCM.Domain`) + el primer repositorio con Dapper** conectado directo a estas tablas?
